@@ -100,6 +100,39 @@ const STATUS_FLOW = ["pending", "preparing", "ready", "sent"];
 const STATUS_LABEL = { pending: "New", preparing: "Preparing", ready: "Complete", sent: "Sent" };
 const STATUS_NEXT_LABEL = { pending: "Start Preparing", preparing: "Mark Complete", ready: "Mark Sent" };
 
+// Each dish line on an order has its own status, so the chef can prepare and
+// send items separately for the same table. Older orders (saved before this
+// existed) have no per-item status, so they fall back to the order's status.
+// The order-level status is always the LEAST advanced item — an order only
+// counts as "Sent"/"Complete" once every dish on it is.
+function itemStatus(order, item) { return item.status || order.status; }
+function deriveOrderStatus(items, fallback = "pending") {
+  if (!items.length) return fallback;
+  return STATUS_FLOW[Math.min(...items.map((it) => STATUS_FLOW.indexOf(it.status || fallback)))];
+}
+// Moves every dish matching pred(order, item, currentStatus) one step forward.
+function advanceItemsWhere(orders, pred) {
+  return orders.map((o) => {
+    let changed = false;
+    const items = o.items.map((it) => {
+      const cur = itemStatus(o, it);
+      if (cur === "sent" || !pred(o, it, cur)) return { ...it, status: cur };
+      changed = true;
+      return { ...it, status: STATUS_FLOW[STATUS_FLOW.indexOf(cur) + 1] };
+    });
+    if (!changed) return o;
+    return { ...o, items, status: deriveOrderStatus(items, o.status) };
+  });
+}
+// Appends new dishes to an order: existing dishes keep their own status, the
+// new ones start as "pending" (so the kitchen sees fresh work).
+function appendItemsToOrder(order, newItems) {
+  const kept = order.items.map((it) => ({ ...it, status: itemStatus(order, it) }));
+  const added = newItems.map((it) => ({ ...it, status: "pending" }));
+  const items = [...kept, ...added];
+  return { ...order, items, status: deriveOrderStatus(items), updatedAt: new Date().toISOString() };
+}
+
 // ---------------------------------------------------------------------------
 // Sound alerts — generated tones (no audio file to host). Browsers block
 // audio until the page has had a user gesture (a click/tap), so we "unlock"
@@ -111,6 +144,7 @@ const STATUS_NEXT_LABEL = { pending: "Start Preparing", preparing: "Mark Complet
 // None of this can exceed the device's physical volume setting — a website
 // can't override that, only max out what it's allowed to play within it.
 // ---------------------------------------------------------------------------
+const SESSION_KEY = "serengeti_session_user";
 let sharedAudioCtx = null;
 function unlockAudio() {
   try {
@@ -205,10 +239,55 @@ export default function App() {
   }, [loaded]);
 
   useEffect(() => {
-    const handler = (e) => { setCurrentUser(e.detail); setGlobalView("home"); };
+    const handler = (e) => {
+      setCurrentUser(e.detail); setGlobalView("home");
+      try { localStorage.setItem(SESSION_KEY, e.detail.id); } catch (err) { /* storage blocked — session just won't survive a reload */ }
+    };
     window.addEventListener("rt-login", handler);
     return () => window.removeEventListener("rt-login", handler);
   }, []);
+
+  // Stay logged in across reloads, tab discards and phone restarts — until the
+  // person taps Log out. Restores once profiles have loaded, and only if that
+  // profile still exists (so removing a staff member also ends their session).
+  const restoredRef = useRef(false);
+  useEffect(() => {
+    if (loading || restoredRef.current) return;
+    restoredRef.current = true;
+    try {
+      const id = localStorage.getItem(SESSION_KEY);
+      const p = id && profiles.find((x) => x.id === id);
+      if (p) setCurrentUser(p);
+      else if (id) localStorage.removeItem(SESSION_KEY);
+    } catch (err) { /* ignore */ }
+  }, [loading, profiles]);
+
+  const handleLogout = () => {
+    try { localStorage.removeItem(SESSION_KEY); } catch (err) { /* ignore */ }
+    setCurrentUser(null);
+  };
+
+  // While logged in: keep the screen awake (so the phone doesn't lock and
+  // freeze the app), and keep the audio engine unlocked/running.
+  useEffect(() => {
+    if (!currentUser) return;
+    let lock = null;
+    const requestLock = async () => {
+      try { if ("wakeLock" in navigator) lock = await navigator.wakeLock.request("screen"); } catch (err) { /* not supported or denied */ }
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible") { requestLock(); unlockAudio(); }
+    };
+    requestLock();
+    document.addEventListener("visibilitychange", onVisible);
+    // Any tap re-unlocks audio — covers restored sessions, where there was no login tap.
+    window.addEventListener("pointerdown", unlockAudio);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("pointerdown", unlockAudio);
+      try { lock && lock.release(); } catch (err) { /* ignore */ }
+    };
+  }, [currentUser]);
 
   const persist = { profiles: (n) => { setProfiles(n); persistToFirestore(KEYS.profiles, n); },
     menu: (n) => { setMenu(n); persistToFirestore(KEYS.menu, n); },
@@ -255,7 +334,7 @@ export default function App() {
       ) : !currentUser ? (
         <LoginScreen profiles={profiles} setProfiles={persist.profiles} />
       ) : (
-        <Shell currentUser={currentUser} onLogout={() => setCurrentUser(null)} syncedAt={syncedAt}>
+        <Shell currentUser={currentUser} onLogout={handleLogout} syncedAt={syncedAt}>
           {showOrderToggle && (
             <div className="flex gap-1 mb-5 bg-[#F0EBDD] rounded-full p-1 w-fit no-print">
               <button onClick={() => setGlobalView("home")}
@@ -311,29 +390,42 @@ function useOrderNotifications(orders, currentUser) {
     if (!currentUser) { prevRef.current = null; return; }
     const prev = prevRef.current;
 
+    // Snapshot of every order: its dishes and each dish's own status.
+    const snapshot = () => {
+      const map = {};
+      orders.forEach((o) => {
+        const items = {};
+        o.items.forEach((it) => { items[it.id] = itemStatus(o, it); });
+        map[o.id] = items;
+      });
+      return map;
+    };
+
     if (prev === null) {
       // First snapshot after login — just record state, don't fire alerts
       // for orders that already existed before this session started.
-      const map = {};
-      orders.forEach((o) => { map[o.id] = o.status; });
-      prevRef.current = map;
+      prevRef.current = snapshot();
       return;
     }
 
-    const nextMap = {};
+    const nextMap = snapshot();
     let newOrderForChef = null;
     let reopenedForChef = null;
-    let statusChangeForOthers = null;
+    let statusChange = null; // { order, status, names }
 
     orders.forEach((o) => {
-      nextMap[o.id] = o.status;
-      const isNew = !(o.id in prev);
-      if (isNew) {
+      const before = prev[o.id];
+      if (!before) {
         if (currentUser.role === "chef" && o.status === "pending") newOrderForChef = o;
-      } else if (prev[o.id] !== o.status) {
-        if (currentUser.role === "chef" && o.status === "pending") reopenedForChef = o;
-        if (currentUser.role === "server" || currentUser.role === "manager" || currentUser.role === "owner") {
-          statusChangeForOthers = o;
+        return;
+      }
+      const now = nextMap[o.id];
+      const addedIds = Object.keys(now).filter((id) => !(id in before));
+      if (addedIds.length && currentUser.role === "chef") reopenedForChef = { order: o, count: addedIds.length };
+      if (["server", "manager", "owner"].includes(currentUser.role)) {
+        const changedItems = o.items.filter((it) => it.id in before && before[it.id] !== now[it.id]);
+        if (changedItems.length) {
+          statusChange = { order: o, status: now[changedItems[0].id], names: changedItems.map((it) => `${it.qty}× ${it.name}`) };
         }
       }
     });
@@ -344,18 +436,34 @@ function useOrderNotifications(orders, currentUser) {
       setToast({ tone: "new", title: `New order — Table ${newOrderForChef.table}`, subtitle: `${newOrderForChef.items.length} item${newOrderForChef.items.length !== 1 ? "s" : ""} from ${newOrderForChef.serverName}` });
     } else if (reopenedForChef) {
       playNewOrderAlert();
-      setToast({ tone: "new", title: `More dishes added — Table ${reopenedForChef.table}`, subtitle: `${reopenedForChef.items.length} item${reopenedForChef.items.length !== 1 ? "s" : ""} total on this order now` });
-    } else if (statusChangeForOthers) {
+      setToast({ tone: "new", title: `More dishes added — Table ${reopenedForChef.order.table}`, subtitle: `${reopenedForChef.count} new item${reopenedForChef.count !== 1 ? "s" : ""} on this order` });
+    } else if (statusChange) {
       playStatusAlert();
-      setToast({ tone: "status", title: `Table ${statusChangeForOthers.table} → ${STATUS_LABEL[statusChangeForOthers.status]}`, subtitle: "Updated by the kitchen" });
+      const shown = statusChange.names.slice(0, 3).join(", ") + (statusChange.names.length > 3 ? ` +${statusChange.names.length - 3} more` : "");
+      setToast({ tone: "status", title: `Table ${statusChange.order.table} → ${STATUS_LABEL[statusChange.status]}`, subtitle: shown });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [orders, currentUser]);
 
+  // Status updates auto-dismiss after 7s. New-order alerts are different: they
+  // stay on screen and the alarm repeats every 4s (for up to 2 minutes) until
+  // someone taps the popup — so a busy kitchen can't miss one.
   useEffect(() => {
     if (!toast) return;
-    const t = setTimeout(() => setToast(null), 7000);
-    return () => clearTimeout(t);
+    if (toast.tone !== "new") {
+      const t = setTimeout(() => setToast(null), 7000);
+      return () => clearTimeout(t);
+    }
+    let count = 0;
+    const buzz = () => { try { navigator.vibrate && navigator.vibrate([400, 150, 400, 150, 400]); } catch (e) { /* unsupported */ } };
+    buzz();
+    const iv = setInterval(() => {
+      count += 1;
+      if (count >= 30) { clearInterval(iv); return; }
+      playNewOrderAlert();
+      buzz();
+    }, 4000);
+    return () => clearInterval(iv);
   }, [toast]);
 
   return [toast, setToast];
@@ -693,14 +801,22 @@ function Tag({ children, tone = "default" }) {
 // ---------------------------------------------------------------------------
 // Order Ticket (shared visual component — kitchen/ops functional views)
 // ---------------------------------------------------------------------------
-function OrderTicket({ order, footer, onAddItems }) {
+function OrderTicket({ order, footer, onAddItems, selection }) {
+  // selection (chef only): { selected: Set of item ids, onToggle(itemId) } — lets
+  // the chef tick specific dishes and act on just those.
   const stubColor = order.urgent ? "#C1694F" : order.quick ? "#C9A66B" : "#5B8FA3";
   const mins = Math.max(0, Math.round((Date.now() - new Date(order.updatedAt || order.createdAt).getTime()) / 60000));
+  const itemTone = (st) => (st === "pending" ? "pending" : st === "sent" ? "ready" : st === "ready" ? "quick" : "default");
   return (
     <div className="bg-white rounded-2xl shadow-md border-l-[6px] overflow-hidden" style={{ borderColor: stubColor }}>
       <div className="px-4 pt-3 pb-2 flex items-center justify-between gap-2">
         <div className="min-w-0">
           <div className="font-display text-xl font-600 text-[#16261F] leading-tight">Table {order.table}</div>
+          {(order.customerName || order.customerPhone) && (
+            <div className="font-ui text-xs text-[#16261F] truncate">
+              {order.customerName}{order.customerName && order.customerPhone ? " · " : ""}{order.customerPhone}
+            </div>
+          )}
           <div className="font-ticket text-[10px] text-[#9C9686] uppercase tracking-widest truncate">{order.serverName} · {mins}m ago{order.updatedAt ? " (updated)" : ""}</div>
         </div>
         <div className="flex gap-1 flex-wrap justify-end shrink-0">
@@ -711,15 +827,28 @@ function OrderTicket({ order, footer, onAddItems }) {
       </div>
       <div className="perf" />
       <div className="px-4 py-3 space-y-2 font-ticket">
-        {order.items.map((it) => (
-          <div key={it.id} className="text-sm">
-            <div className="flex justify-between text-[#16261F] gap-2">
-              <span className="min-w-0">{it.qty}× {it.name}</span>
-              <span className="shrink-0">{money(it.price * it.qty)}</span>
+        {order.items.map((it) => {
+          const st = itemStatus(order, it);
+          const canSelect = selection && st !== "sent";
+          return (
+            <div key={it.id} className="text-sm">
+              <div className="flex justify-between text-[#16261F] gap-2 items-start">
+                <span className="min-w-0 flex items-start gap-2">
+                  {canSelect && (
+                    <input type="checkbox" checked={selection.selected.has(it.id)} onChange={() => selection.onToggle(it.id)}
+                      className="mt-0.5 w-4 h-4 accent-[#7C8F5E] shrink-0" />
+                  )}
+                  <span className={st === "sent" ? "line-through text-[#9C9686]" : ""}>{it.qty}× {it.name}</span>
+                </span>
+                <span className="shrink-0 flex items-center gap-2">
+                  <Tag tone={itemTone(st)}>{STATUS_LABEL[st]}</Tag>
+                  <span>{money(it.price * it.qty)}</span>
+                </span>
+              </div>
+              {it.remarks && <div className="text-[11px] text-[#C1694F] pl-4">note: {it.remarks}</div>}
             </div>
-            {it.remarks && <div className="text-[11px] text-[#C1694F] pl-4">note: {it.remarks}</div>}
-          </div>
-        ))}
+          );
+        })}
       </div>
       {onAddItems && !order.billed && (
         <div className="px-4 pb-2">
@@ -828,6 +957,8 @@ function DishCard({ item, qty, onAdd, onRemove }) {
 // ---------------------------------------------------------------------------
 function ServerDashboard({ currentUser, menu, orders, setOrders }) {
   const [table, setTable] = useState("");
+  const [customerName, setCustomerName] = useState("");
+  const [customerPhone, setCustomerPhone] = useState("");
   const [urgent, setUrgent] = useState(false);
   const [quick, setQuick] = useState(false);
   const [cart, setCart] = useState([]);
@@ -868,21 +999,19 @@ function ServerDashboard({ currentUser, menu, orders, setOrders }) {
   const submitOrder = () => {
     if (!table.trim() || cart.length === 0) return;
     const newOrder = {
-      id: uid(), table: table.trim(), items: cart, urgent, quick,
+      id: uid(), table: table.trim(), items: cart.map((l) => ({ ...l, status: "pending" })), urgent, quick,
+      customerName: customerName.trim(), customerPhone: customerPhone.trim(),
       status: "pending", serverName: currentUser.name, createdAt: new Date().toISOString(), billed: false,
     };
     setOrders([newOrder, ...orders]);
-    setCart([]); setUrgent(false); setQuick(false); setTable("");
+    setCart([]); setUrgent(false); setQuick(false); setTable(""); setCustomerName(""); setCustomerPhone("");
   };
 
   // Appends newly-ordered dishes onto an existing, not-yet-billed order —
   // and reopens it to "pending" so the kitchen knows there's fresh work,
   // even if the original order had already been marked Sent.
   const addItemsToOrder = (order, newItems) => {
-    setOrders(orders.map((o) => o.id === order.id
-      ? { ...o, items: [...o.items, ...newItems], status: "pending", updatedAt: new Date().toISOString() }
-      : o
-    ));
+    setOrders(orders.map((o) => o.id === order.id ? appendItemsToOrder(o, newItems) : o));
     setAddingToOrder(null);
   };
 
@@ -906,6 +1035,10 @@ function ServerDashboard({ currentUser, menu, orders, setOrders }) {
           <div className="flex flex-wrap gap-2 sm:gap-3 mb-4">
             <input value={table} onChange={(e) => setTable(e.target.value)} placeholder="Table number" inputMode="numeric"
               className="border border-[#EAE4D3] bg-white px-4 py-2.5 rounded-full text-sm font-ticket w-32 sm:w-40 shadow-sm" />
+            <input value={customerName} onChange={(e) => setCustomerName(e.target.value)} placeholder="Customer name (optional)"
+              className="border border-[#EAE4D3] bg-white px-4 py-2.5 rounded-full text-sm font-ui w-44 sm:w-52 shadow-sm" />
+            <input value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} placeholder="Mobile (optional)" inputMode="tel"
+              className="border border-[#EAE4D3] bg-white px-4 py-2.5 rounded-full text-sm font-ticket w-36 sm:w-44 shadow-sm" />
             <button onClick={() => setUrgent(!urgent)}
               className={`px-4 py-2.5 rounded-full text-xs font-ui font-medium uppercase tracking-widest flex items-center gap-1.5 shadow-sm transition ${urgent ? "bg-[#C1694F] text-white" : "bg-white text-[#5c5648]"}`}>
               <Flame size={14} /> Urgent
@@ -1089,50 +1222,140 @@ function AddItemsModal({ order, menu, onClose, onSubmit }) {
 // ---------------------------------------------------------------------------
 function ChefDashboard({ orders, setOrders, menu, setMenu, kitchenChecklists, setKitchenChecklists, currentUser }) {
   const [tab, setTab] = useState("kitchen");
+  const [kitchenView, setKitchenView] = useState("table"); // "table" | "item"
+  const [selected, setSelected] = useState(() => new Set()); // keys: "orderId|itemId"
   const visible = orders.filter(o => !o.billed).sort((a, b) => {
     if (a.urgent !== b.urgent) return a.urgent ? -1 : 1;
     return new Date(a.createdAt) - new Date(b.createdAt);
   });
 
-  const advance = (order) => {
-    const idx = STATUS_FLOW.indexOf(order.status);
-    const nextStatus = STATUS_FLOW[Math.min(idx + 1, STATUS_FLOW.length - 1)];
-    setOrders(orders.map(o => o.id === order.id ? { ...o, status: nextStatus } : o));
-  };
+  const keyOf = (o, it) => `${o.id}|${it.id}`;
+  const toggle = (orderId, itemId) => setSelected((prev) => {
+    const next = new Set(prev);
+    const k = `${orderId}|${itemId}`;
+    next.has(k) ? next.delete(k) : next.add(k);
+    return next;
+  });
+
+  // Move dishes one step forward (pending → preparing → complete → sent).
+  const advanceWhere = (pred) => { setOrders(advanceItemsWhere(orders, pred)); setSelected(new Set()); };
+  const advanceOrderAll = (order) => advanceWhere((o) => o.id === order.id);
+  const advanceOrderSelected = (order) => advanceWhere((o, it) => o.id === order.id && selected.has(keyOf(o, it)));
 
   const grouped = visible.reduce((acc, o) => {
     (acc[o.table] = acc[o.table] || []).push(o);
     return acc;
   }, {});
 
+  // "By item": every dish still to be made, added up across all open orders.
+  const byItem = {};
+  visible.forEach((o) => o.items.forEach((it) => {
+    const st = itemStatus(o, it);
+    if (st === "sent") return;
+    const key = it.menuItemId || it.name;
+    const row = byItem[key] || (byItem[key] = { name: it.name, total: 0, counts: { pending: 0, preparing: 0, ready: 0 }, lines: [] });
+    row.total += it.qty;
+    row.counts[st] += it.qty;
+    row.lines.push({ order: o, item: it, status: st });
+  }));
+  const itemRows = Object.entries(byItem).sort((a, b) => b[1].total - a[1].total);
+
   return (
     <div>
       <NavTabs tabs={[["kitchen", "Kitchen", ChefHat], ["menu", "Menu", UtensilsCrossed], ["kitchenChecklist", "Kitchen Checklist", ListChecks]]} current={tab} onChange={setTab} />
       {tab === "kitchen" ? (
         <div>
-          <div className="flex items-center gap-2 mb-4">
-            <ChefHat className="text-[#C1694F]" size={20} />
-            <h2 className="font-display text-2xl font-600 text-[#16261F]">Kitchen — Orders by Table</h2>
+          <div className="flex items-center justify-between flex-wrap gap-3 mb-4">
+            <div className="flex items-center gap-2">
+              <ChefHat className="text-[#C1694F]" size={20} />
+              <h2 className="font-display text-2xl font-600 text-[#16261F]">{kitchenView === "table" ? "Kitchen — Orders by Table" : "Kitchen — Orders by Item"}</h2>
+            </div>
+            <div className="flex gap-1 bg-[#F0EBDD] rounded-full p-1">
+              <button onClick={() => setKitchenView("table")} className={`px-4 py-1.5 rounded-full text-xs font-ui font-medium uppercase tracking-wide ${kitchenView === "table" ? "bg-[#16261F] text-white" : "text-[#5c5648]"}`}>By Table</button>
+              <button onClick={() => setKitchenView("item")} className={`px-4 py-1.5 rounded-full text-xs font-ui font-medium uppercase tracking-wide ${kitchenView === "item" ? "bg-[#16261F] text-white" : "text-[#5c5648]"}`}>By Item</button>
+            </div>
           </div>
-          {Object.keys(grouped).length === 0 && <p className="text-sm text-[#9C9686] font-ui">No orders in progress.</p>}
-          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {Object.entries(grouped).map(([table, tableOrders]) => (
-              <div key={table} className="space-y-3">
-                {tableOrders.map((o) => (
-                  <OrderTicket key={o.id} order={o} footer={
-                    o.status !== "sent" ? (
-                      <button onClick={() => advance(o)}
-                        className="w-full bg-[#7C8F5E] text-white py-3 rounded-full text-xs font-ui font-semibold uppercase tracking-widest flex items-center justify-center gap-2 shadow-sm">
-                        <Check size={14} /> {STATUS_NEXT_LABEL[o.status]}
-                      </button>
-                    ) : (
-                      <div className="w-full text-center text-[#7C8F5E] text-xs font-ui font-medium uppercase tracking-widest py-1">✓ Sent to table</div>
-                    )
-                  } />
+
+          {kitchenView === "table" ? (
+            <>
+              {Object.keys(grouped).length === 0 && <p className="text-sm text-[#9C9686] font-ui">No orders in progress.</p>}
+              <p className="text-[11px] text-[#9C9686] font-ui mb-3">Tick specific dishes to start, complete or send just those — or use the big button to move the whole order.</p>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {Object.entries(grouped).map(([table, tableOrders]) => (
+                  <div key={table} className="space-y-3">
+                    {tableOrders.map((o) => {
+                      const selCount = o.items.filter((it) => selected.has(keyOf(o, it))).length;
+                      return (
+                        <OrderTicket key={o.id} order={o}
+                          selection={{ selected: new Set(o.items.filter((it) => selected.has(keyOf(o, it))).map((it) => it.id)), onToggle: (itemId) => toggle(o.id, itemId) }}
+                          footer={
+                            o.status !== "sent" || o.items.some((it) => itemStatus(o, it) !== "sent") ? (
+                              <div className="space-y-2">
+                                {selCount > 0 && (
+                                  <button onClick={() => advanceOrderSelected(o)}
+                                    className="w-full bg-[#C9A66B] text-white py-3 rounded-full text-xs font-ui font-semibold uppercase tracking-widest flex items-center justify-center gap-2 shadow-sm">
+                                    <Check size={14} /> Move {selCount} selected to next step
+                                  </button>
+                                )}
+                                <button onClick={() => advanceOrderAll(o)}
+                                  className="w-full bg-[#7C8F5E] text-white py-3 rounded-full text-xs font-ui font-semibold uppercase tracking-widest flex items-center justify-center gap-2 shadow-sm">
+                                  <Check size={14} /> {STATUS_NEXT_LABEL[o.status] || "Mark Sent"} — all dishes
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="w-full text-center text-[#7C8F5E] text-xs font-ui font-medium uppercase tracking-widest py-1">✓ Sent to table</div>
+                            )
+                          } />
+                      );
+                    })}
+                  </div>
                 ))}
               </div>
-            ))}
-          </div>
+            </>
+          ) : (
+            <div>
+              {itemRows.length === 0 && <p className="text-sm text-[#9C9686] font-ui">Nothing left to make right now.</p>}
+              <p className="text-[11px] text-[#9C9686] font-ui mb-3">Totals across all open orders (dishes already sent are left out). Use the buttons to move every matching dish at once.</p>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {itemRows.map(([key, row]) => (
+                  <div key={key} className="bg-white rounded-2xl shadow-md overflow-hidden">
+                    <div className="px-4 pt-3 pb-2 flex items-center justify-between gap-2">
+                      <div className="font-display text-lg font-600 text-[#16261F] leading-tight min-w-0">{row.name}</div>
+                      <div className="font-display text-3xl font-700 text-[#C1694F] shrink-0">{row.total}</div>
+                    </div>
+                    <div className="px-4 flex gap-1.5 flex-wrap mb-2">
+                      {row.counts.pending > 0 && <Tag tone="pending">{row.counts.pending} new</Tag>}
+                      {row.counts.preparing > 0 && <Tag>{row.counts.preparing} preparing</Tag>}
+                      {row.counts.ready > 0 && <Tag tone="quick">{row.counts.ready} complete</Tag>}
+                    </div>
+                    <div className="perf" />
+                    <div className="px-4 py-2 space-y-1 font-ticket text-xs">
+                      {row.lines.map(({ order, item, status }) => (
+                        <div key={`${order.id}|${item.id}`}>
+                          <div className="flex justify-between gap-2 text-[#16261F]">
+                            <span>Table {order.table} · {item.qty}×{order.urgent ? " · RUSH" : ""}</span>
+                            <span className="text-[#9C9686]">{STATUS_LABEL[status]}</span>
+                          </div>
+                          {item.remarks && <div className="text-[11px] text-[#C1694F] pl-2">note: {item.remarks}</div>}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="px-4 pb-4 pt-1 space-y-2">
+                      {[["pending", "Start preparing"], ["preparing", "Mark complete"], ["ready", "Mark sent"]].map(([st, label]) =>
+                        row.counts[st] > 0 ? (
+                          <button key={st}
+                            onClick={() => advanceWhere((o, it, cur) => (it.menuItemId || it.name) === key && cur === st)}
+                            className="w-full bg-[#7C8F5E] text-white py-2.5 rounded-full text-xs font-ui font-semibold uppercase tracking-widest flex items-center justify-center gap-2 shadow-sm">
+                            <Check size={14} /> {label} ({row.counts[st]})
+                          </button>
+                        ) : null
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       ) : tab === "menu" ? (
         <AvailabilityBoard menu={menu} setMenu={setMenu} />
@@ -1493,10 +1716,7 @@ function OrdersOverview({ orders, setOrders, menu }) {
   const active = orders.filter(o => !o.billed).sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   const [addingToOrder, setAddingToOrder] = useState(null);
   const addItemsToOrder = (order, newItems) => {
-    setOrders(orders.map((o) => o.id === order.id
-      ? { ...o, items: [...o.items, ...newItems], status: "pending", updatedAt: new Date().toISOString() }
-      : o
-    ));
+    setOrders(orders.map((o) => o.id === order.id ? appendItemsToOrder(o, newItems) : o));
     setAddingToOrder(null);
   };
   return (
@@ -1606,7 +1826,15 @@ function Billing({ orders, setOrders, bills, setBills }) {
     <div className="grid md:grid-cols-3 gap-6">
       <div className="md:col-span-2">
         <label className="text-xs font-ui uppercase text-[#9C9686] tracking-widest font-medium">Table ready to bill</label>
-        <select value={selectedTable} onChange={(e) => setSelectedTable(e.target.value)} className="w-full border border-[#EAE4D3] bg-white rounded-full px-4 py-3 text-sm mt-1 mb-4 shadow-sm">
+        <select value={selectedTable} onChange={(e) => {
+          const t = e.target.value;
+          setSelectedTable(t);
+          // Pre-fill the bill with whatever the server captured when taking the order.
+          const withName = orders.find((o) => o.table === t && !o.billed && o.customerName);
+          const withPhone = orders.find((o) => o.table === t && !o.billed && o.customerPhone);
+          setCustomerName(withName ? withName.customerName : "");
+          setCustomerPhone(withPhone ? withPhone.customerPhone : "");
+        }} className="w-full border border-[#EAE4D3] bg-white rounded-full px-4 py-3 text-sm mt-1 mb-4 shadow-sm">
           <option value="">Select a table…</option>
           {billableTables.map((t) => <option key={t} value={t}>Table {t}</option>)}
         </select>
