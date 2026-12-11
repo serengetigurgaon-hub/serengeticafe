@@ -741,7 +741,6 @@ function LoginScreen({ profiles, setProfiles, onGuestLogin }) {
               <div className="font-ui text-[11px] text-[#5c5648] mt-1">Log in with your PIN</div>
             </button>
           </div>
-          <CustomerMenuCard />
         </div>
       ) : mode === "guest" && profiles.length > 0 ? (
         <GuestLoginForm onSubmit={onGuestLogin} onBack={() => setMode("choose")}
