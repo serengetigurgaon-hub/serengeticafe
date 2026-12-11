@@ -306,6 +306,11 @@ export default function App() {
     try { localStorage.setItem(GUEST_KEY, JSON.stringify(g)); } catch (e) { /* ignore */ }
     setGuest(g);
   };
+  const guestChangeTable = (table) => {
+    const g = { ...guest, table };
+    try { localStorage.setItem(GUEST_KEY, JSON.stringify(g)); } catch (e) { /* ignore */ }
+    setGuest(g);
+  };
   const guestExit = () => {
     try { localStorage.removeItem(GUEST_KEY); } catch (e) { /* ignore */ }
     setGuest(null);
@@ -381,7 +386,7 @@ export default function App() {
           </div>
         </div>
       ) : !currentUser && guest ? (
-        <GuestApp guest={guest} menu={menu} orders={orders} onExit={guestExit} />
+        <GuestApp guest={guest} menu={menu} orders={orders} onExit={guestExit} onChangeTable={guestChangeTable} />
       ) : !currentUser ? (
         <LoginScreen profiles={profiles} setProfiles={persist.profiles} onGuestLogin={guestLogin} />
       ) : (
@@ -862,7 +867,7 @@ function GuestLoginForm({ onSubmit, onBack, initialTable }) {
 // GUEST APP — a customer orders from their own phone. Name, mobile and table
 // are fixed at login; "We're done" closes the table and bills automatically.
 // ---------------------------------------------------------------------------
-function GuestApp({ guest, menu, orders, onExit }) {
+function GuestApp({ guest, menu, orders, onExit, onChangeTable }) {
   const [cart, setCart] = useState([]);
   const [note, setNote] = useState("");
   const [search, setSearch] = useState("");
@@ -874,8 +879,14 @@ function GuestApp({ guest, menu, orders, onExit }) {
   const [bill, setBill] = useState(null);
   const [error, setError] = useState("");
 
-  const isMine = (o) => !o.billed && o.table === guest.table && phoneKey(o.customerPhone) === phoneKey(guest.phone);
+  // A guest is identified by their MOBILE NUMBER. Table can change between
+  // visits (or mid-visit) — every open order with this mobile is the same
+  // person's order and ends up on the same bill.
+  const isMine = (o) => !o.billed && phoneKey(o.customerPhone) === phoneKey(guest.phone);
+  const [editingTable, setEditingTable] = useState(false);
+  const [tableDraft, setTableDraft] = useState(guest.table);
   const myOrders = orders.filter(isMine).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const otherTables = [...new Set(myOrders.map((o) => o.table))].filter((t) => t !== guest.table);
   const myTotal = myOrders.reduce((s, o) => s + o.items.reduce((s2, it) => s2 + it.price * it.qty, 0), 0);
 
   const categories = [...new Set(menu.map((m) => m.category))];
@@ -930,7 +941,7 @@ function GuestApp({ guest, menu, orders, onExit }) {
     setClosing(true); setError("");
     try {
       const b = await guestCloseTable(isMine, (mine) => ({
-        id: uid(), table: guest.table, customerName: guest.name, customerPhone: guest.phone,
+        id: uid(), table: [...new Set(mine.map((o) => o.table))].join(", "), customerName: guest.name, customerPhone: guest.phone,
         items: mine.flatMap((o) => o.items.map((it) => ({ name: it.name, price: it.price, qty: it.qty, remarks: it.remarks }))),
         extras: [], total: mine.reduce((s, o) => s + o.items.reduce((s2, it) => s2 + it.price * it.qty, 0), 0),
         createdAt: new Date().toISOString(), source: "guest", orderCount: mine.length,
@@ -967,7 +978,16 @@ function GuestApp({ guest, menu, orders, onExit }) {
             <img src={BRAND.logo} alt="Serengeti" className="h-10 w-auto drop-shadow" />
             <div className="min-w-0">
               <div className="font-display text-xl font-600 text-white leading-tight truncate">Hi, {guest.name}</div>
-              <div className="font-ui text-[10px] text-[#C9A66B] uppercase tracking-widest truncate">Table {guest.table} · {guest.phone}</div>
+              {editingTable ? (
+                <form className="flex items-center gap-1 mt-0.5" onSubmit={(e) => { e.preventDefault(); if (tableDraft.trim()) { onChangeTable(tableDraft.trim()); setEditingTable(false); } }}>
+                  <input autoFocus value={tableDraft} onChange={(e) => setTableDraft(e.target.value)} inputMode="numeric" className="w-16 rounded-full px-2 py-0.5 text-xs font-ticket text-[#16261F]" />
+                  <button type="submit" className="text-[#C9A66B] text-xs font-ui underline">Save</button>
+                </form>
+              ) : (
+                <div className="font-ui text-[10px] text-[#C9A66B] uppercase tracking-widest truncate">
+                  Table {guest.table} · {guest.phone} <button onClick={() => { setTableDraft(guest.table); setEditingTable(true); }} className="underline normal-case tracking-normal ml-1">change table</button>
+                </div>
+              )}
             </div>
           </div>
           <button onClick={onExit} className="shrink-0 text-[#EAE4D3] text-xs font-ui underline flex items-center gap-1"><LogOut size={14} /> Leave</button>
@@ -1052,7 +1072,7 @@ function GuestApp({ guest, menu, orders, onExit }) {
               <div className="bg-white rounded-2xl shadow-md p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
                   <div className="font-display text-lg font-600 text-[#16261F]">Finished? Total so far {money(myTotal)}</div>
-                  <p className="text-xs font-ui text-[#5c5648]">We'll close your table and prepare your bill right away.</p>
+                  <p className="text-xs font-ui text-[#5c5648]">We'll close your table and prepare your bill right away.{otherTables.length > 0 ? ` This includes your orders from Table ${otherTables.join(", ")}.` : ""}</p>
                 </div>
                 <button onClick={() => setConfirmClose(true)}
                   className="bg-[#C1694F] text-white px-5 py-3 rounded-full text-sm font-ui font-semibold uppercase tracking-wide shadow-lg flex items-center justify-center gap-2">
@@ -1077,7 +1097,7 @@ function GuestApp({ guest, menu, orders, onExit }) {
           <div className="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl" onClick={(e) => e.stopPropagation()}>
             <p className="font-display text-2xl font-600 text-[#16261F] mb-2">Close your table?</p>
             <p className="font-ui text-sm text-[#5c5648] mb-4">
-              This ends your ordering and creates one bill for everything you've ordered ({money(myTotal)}). To order more afterwards, you'll log in again.
+              This ends your ordering and creates one bill for everything you've ordered under {guest.phone}{otherTables.length > 0 ? `, across tables ${[guest.table, ...otherTables].join(", ")}` : ""} ({money(myTotal)}). To order more afterwards, you'll log in again.
             </p>
             <div className="flex gap-2">
               <button onClick={() => setConfirmClose(false)} disabled={closing} className="flex-1 bg-[#F0EBDD] text-[#16261F] py-3 rounded-full text-sm font-ui font-semibold uppercase">Not yet</button>
@@ -2143,7 +2163,15 @@ function Billing({ orders, setOrders, bills, setBills }) {
   const [extraForm, setExtraForm] = useState({ name: "", price: "" });
   const [finalizedBill, setFinalizedBill] = useState(null);
 
-  const tableOrders = orders.filter(o => o.table === selectedTable && !o.billed && (o.status === "sent" || o.status === "ready"));
+  const tableBaseOrders = orders.filter(o => o.table === selectedTable && !o.billed && (o.status === "sent" || o.status === "ready"));
+  // Same mobile number = same person: pull in all of their other open orders
+  // (any table, any status) so everything lands on ONE bill.
+  const billPhones = new Set(tableBaseOrders.map((o) => phoneKey(o.customerPhone)).filter(Boolean));
+  const mergedOrders = billPhones.size
+    ? orders.filter((o) => !o.billed && !tableBaseOrders.some((b) => b.id === o.id) && billPhones.has(phoneKey(o.customerPhone)))
+    : [];
+  const tableOrders = [...tableBaseOrders, ...mergedOrders];
+  const billTables = [...new Set([selectedTable, ...tableOrders.map((o) => o.table)])].filter(Boolean);
   const dishSubtotal = tableOrders.reduce((s, o) => s + o.items.reduce((s2, it) => s2 + it.price * it.qty, 0), 0);
   const extrasTotal = extras.reduce((s, e) => s + (parseFloat(e.price) || 0), 0);
   const grandTotal = dishSubtotal + extrasTotal;
@@ -2160,7 +2188,7 @@ function Billing({ orders, setOrders, bills, setBills }) {
     if (!selectedTable || tableOrders.length === 0) return;
     const allItems = tableOrders.flatMap(o => o.items.map(it => ({ name: it.name, price: it.price, qty: it.qty, remarks: it.remarks })));
     const bill = {
-      id: uid(), table: selectedTable, customerName: customerName.trim() || "Guest", customerPhone: customerPhone.trim(),
+      id: uid(), table: billTables.join(", "), customerName: customerName.trim() || "Guest", customerPhone: customerPhone.trim(),
       items: allItems, extras, total: grandTotal, createdAt: new Date().toISOString(),
     };
     setBills([bill, ...bills]);
@@ -2197,10 +2225,15 @@ function Billing({ orders, setOrders, bills, setBills }) {
         {selectedTable && (
           <div className="bg-white rounded-2xl shadow-md p-4">
             <div className="font-display text-lg font-600 text-[#16261F] mb-3">Table {selectedTable} — Items</div>
+            {mergedOrders.length > 0 && (
+              <div className="mb-3 rounded-xl bg-[#C9A66B]/15 px-3 py-2 text-xs font-ui text-[#8a6f42]">
+                Same mobile number: this bill also includes {mergedOrders.length} open order{mergedOrders.length !== 1 ? "s" : ""} from Table {[...new Set(mergedOrders.map((o) => o.table))].join(", ")}. They will be billed together as one.
+              </div>
+            )}
             <div className="font-ticket text-sm space-y-1 mb-3">
-              {tableOrders.flatMap(o => o.items).map((it, i) => (
+              {tableOrders.flatMap(o => o.items.map((it) => ({ ...it, fromTable: o.table }))).map((it, i) => (
                 <div key={i} className="flex justify-between border-b border-dashed border-[#F0EBDD] pb-1">
-                  <span>{it.qty}× {it.name}{it.remarks ? ` (${it.remarks})` : ""}</span>
+                  <span>{it.qty}× {it.name}{it.remarks ? ` (${it.remarks})` : ""}{it.fromTable !== selectedTable ? ` — Table ${it.fromTable}` : ""}</span>
                   <span>{money(it.price * it.qty)}</span>
                 </div>
               ))}
