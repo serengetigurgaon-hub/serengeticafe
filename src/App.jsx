@@ -10,7 +10,7 @@ import {
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, PieChart, Pie, Cell, CartesianGrid } from "recharts";
 import html2canvas from "html2canvas";
 import { initializeApp } from "firebase/app";
-import { getFirestore, doc, setDoc, onSnapshot } from "firebase/firestore";
+import { getFirestore, doc, setDoc, onSnapshot, runTransaction } from "firebase/firestore";
 
 // ---------------------------------------------------------------------------
 // Firebase setup — Serengeti · The Eden Park staff app
@@ -65,6 +65,42 @@ async function persistToFirestore(key, val) {
   } catch (e) {
     console.error("Firestore write failed for", key, e);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Guest (customer) helpers. Guests share the same Firestore documents as staff,
+// but because the app stores each list as ONE document, a plain overwrite from a
+// guest's phone could wipe out a change a chef made a second earlier. So guest
+// writes use transactions: read the latest list, change it, write it back — and
+// Firestore retries automatically if someone else wrote in between.
+// ---------------------------------------------------------------------------
+const GUEST_KEY = "serengeti_guest_session";
+const phoneKey = (p) => String(p || "").replace(/\D/g, "").slice(-10);
+const readList = (snap) => (snap.exists() && Array.isArray(snap.data().data) ? snap.data().data : []);
+
+async function guestPlaceOrder(newOrder) {
+  await runTransaction(db, async (tx) => {
+    const ref = docRef(KEYS.orders);
+    const cur = readList(await tx.get(ref));
+    tx.set(ref, { data: [newOrder, ...cur] });
+  });
+}
+
+// Bills every open order that matches, as ONE clubbed bill. Returns the bill,
+// or null if nothing was left to bill (e.g. staff already billed the table).
+async function guestCloseTable(matches, makeBill) {
+  return runTransaction(db, async (tx) => {
+    const oRef = docRef(KEYS.orders);
+    const bRef = docRef(KEYS.bills);
+    const orders = readList(await tx.get(oRef));
+    const bills = readList(await tx.get(bRef));
+    const mine = orders.filter((o) => !o.billed && matches(o));
+    if (mine.length === 0) return null;
+    const bill = makeBill(mine);
+    tx.set(bRef, { data: [bill, ...bills] });
+    tx.set(oRef, { data: orders.map((o) => (mine.some((m) => m.id === o.id) ? { ...o, billed: true } : o)) });
+    return bill;
+  });
 }
 
 // Rewrites a Cloudinary URL to auto-resize (max 800px wide), auto-compress,
@@ -211,6 +247,9 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [loaded, setLoaded] = useState({ profiles: false, menu: false, orders: false, bills: false, parties: false, checklists: false, kitchenChecklists: false, inventoryItems: false, inventoryReports: false });
   const [currentUser, setCurrentUser] = useState(null);
+  const [guest, setGuest] = useState(() => {
+    try { const g = JSON.parse(localStorage.getItem(GUEST_KEY) || "null"); return g && g.name && g.phone && g.table ? g : null; } catch (e) { return null; }
+  });
   const [syncedAt, setSyncedAt] = useState(null);
   const [globalView, setGlobalView] = useState("home");
 
@@ -261,6 +300,16 @@ export default function App() {
       else if (id) localStorage.removeItem(SESSION_KEY);
     } catch (err) { /* ignore */ }
   }, [loading, profiles]);
+
+  const guestLogin = (g) => {
+    unlockAudio();
+    try { localStorage.setItem(GUEST_KEY, JSON.stringify(g)); } catch (e) { /* ignore */ }
+    setGuest(g);
+  };
+  const guestExit = () => {
+    try { localStorage.removeItem(GUEST_KEY); } catch (e) { /* ignore */ }
+    setGuest(null);
+  };
 
   const handleLogout = () => {
     try { localStorage.removeItem(SESSION_KEY); } catch (err) { /* ignore */ }
@@ -331,8 +380,10 @@ export default function App() {
             <div className="text-[#F3EFE3] font-ticket text-xs tracking-[0.25em] uppercase">Setting the table…</div>
           </div>
         </div>
+      ) : !currentUser && guest ? (
+        <GuestApp guest={guest} menu={menu} orders={orders} onExit={guestExit} />
       ) : !currentUser ? (
-        <LoginScreen profiles={profiles} setProfiles={persist.profiles} />
+        <LoginScreen profiles={profiles} setProfiles={persist.profiles} onGuestLogin={guestLogin} />
       ) : (
         <Shell currentUser={currentUser} onLogout={handleLogout} syncedAt={syncedAt}>
           {showOrderToggle && (
@@ -412,11 +463,13 @@ function useOrderNotifications(orders, currentUser) {
     let newOrderForChef = null;
     let reopenedForChef = null;
     let statusChange = null; // { order, status, names }
+    let guestOrder = null;
 
     orders.forEach((o) => {
       const before = prev[o.id];
       if (!before) {
         if (currentUser.role === "chef" && o.status === "pending") newOrderForChef = o;
+        else if (["server", "manager", "owner"].includes(currentUser.role) && o.source === "guest") guestOrder = o;
         return;
       }
       const now = nextMap[o.id];
@@ -437,6 +490,9 @@ function useOrderNotifications(orders, currentUser) {
     } else if (reopenedForChef) {
       playNewOrderAlert();
       setToast({ tone: "new", title: `More dishes added — Table ${reopenedForChef.order.table}`, subtitle: `${reopenedForChef.count} new item${reopenedForChef.count !== 1 ? "s" : ""} on this order` });
+    } else if (guestOrder) {
+      playStatusAlert();
+      setToast({ tone: "status", title: `Guest order — Table ${guestOrder.table}`, subtitle: `${guestOrder.customerName || "Guest"} placed ${guestOrder.items.length} item${guestOrder.items.length !== 1 ? "s" : ""}` });
     } else if (statusChange) {
       playStatusAlert();
       const shown = statusChange.names.slice(0, 3).join(", ") + (statusChange.names.length > 3 ? ` +${statusChange.names.length - 3} more` : "");
@@ -619,7 +675,13 @@ function CustomerMenuCard() {
   );
 }
 
-function LoginScreen({ profiles, setProfiles }) {
+function LoginScreen({ profiles, setProfiles, onGuestLogin }) {
+  // First screen: Staff or Guest. A QR/link with ?table=5 or ?guest=1 goes
+  // straight to the guest form. Before any staff exist, go straight to setup.
+  const urlParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
+  const [mode, setMode] = useState(
+    profiles.length === 0 ? "staff" : (urlParams.get("guest") === "1" || urlParams.get("table")) ? "guest" : "choose"
+  );
   const [pendingLogin, setPendingLogin] = useState(null);
   const [pinInput, setPinInput] = useState("");
   const [err, setErr] = useState("");
@@ -654,10 +716,32 @@ function LoginScreen({ profiles, setProfiles }) {
       <div className="relative z-10 flex flex-col items-center mb-8 text-center">
         <img src={BRAND.logo} alt="Serengeti" className="h-14 sm:h-16 w-auto mb-3 drop-shadow-lg" />
         <h1 className="font-display text-4xl sm:text-5xl font-600 text-white tracking-tight drop-shadow">Serengeti</h1>
-        <p className="font-ui text-[10px] sm:text-xs text-[#C9A66B] uppercase tracking-[0.35em] mt-1.5 font-medium">The Eden Park · Staff</p>
+        <p className="font-ui text-[10px] sm:text-xs text-[#C9A66B] uppercase tracking-[0.35em] mt-1.5 font-medium">The Eden Park{mode === "staff" ? " · Staff" : mode === "guest" ? " · Guest" : ""}</p>
       </div>
 
-      {profiles.length === 0 ? (
+      {mode === "choose" && profiles.length > 0 ? (
+        <div className="relative z-10 w-full max-w-md">
+          <p className="font-ui text-xs text-[#EAE4D3] uppercase mb-3 tracking-widest text-center font-medium">How would you like to continue?</p>
+          <div className="grid grid-cols-2 gap-3">
+            <button onClick={() => setMode("guest")}
+              className="bg-white/95 hover:bg-white rounded-2xl px-4 py-6 text-left shadow-xl transition backdrop-blur-sm hover:-translate-y-0.5">
+              <div className="w-10 h-10 rounded-full bg-[#C9A66B] text-white flex items-center justify-center mb-3"><Utensils size={18} /></div>
+              <div className="font-display text-xl font-600 text-[#16261F] leading-tight">Guest</div>
+              <div className="font-ui text-[11px] text-[#5c5648] mt-1">Order from your table</div>
+            </button>
+            <button onClick={() => setMode("staff")}
+              className="bg-white/95 hover:bg-white rounded-2xl px-4 py-6 text-left shadow-xl transition backdrop-blur-sm hover:-translate-y-0.5">
+              <div className="w-10 h-10 rounded-full bg-[#16261F] text-white flex items-center justify-center mb-3"><ShieldCheck size={18} /></div>
+              <div className="font-display text-xl font-600 text-[#16261F] leading-tight">Staff</div>
+              <div className="font-ui text-[11px] text-[#5c5648] mt-1">Log in with your PIN</div>
+            </button>
+          </div>
+          <CustomerMenuCard />
+        </div>
+      ) : mode === "guest" && profiles.length > 0 ? (
+        <GuestLoginForm onSubmit={onGuestLogin} onBack={() => setMode("choose")}
+          initialTable={urlParams.get("table") || ""} />
+      ) : profiles.length === 0 ? (
         <div className="relative z-10 w-full max-w-sm bg-white/97 backdrop-blur-xl rounded-3xl p-6 shadow-2xl">
           <p className="font-ui text-xs text-[#9C9686] uppercase mb-4 tracking-widest font-medium">Set up the owner account</p>
           <form onSubmit={createProfile} className="space-y-3">
@@ -691,8 +775,7 @@ function LoginScreen({ profiles, setProfiles }) {
           <button onClick={() => setShowSetup(true)} className="mt-5 text-[#EAE4D3] text-xs font-ui underline mx-auto block">
             + add a staff profile
           </button>
-
-          <CustomerMenuCard />
+          <button onClick={() => setMode("choose")} className="mt-3 text-[#EAE4D3] text-xs font-ui underline mx-auto block">← Back</button>
         </div>
       )}
 
@@ -734,6 +817,274 @@ function LoginScreen({ profiles, setProfiles }) {
               {err && <p className="text-[#C1694F] text-xs mb-2">{err}</p>}
               <button type="submit" className="w-full bg-[#16261F] text-white py-3 rounded-2xl text-sm font-ui font-semibold uppercase tracking-wide">Log In</button>
             </form>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GuestLoginForm({ onSubmit, onBack, initialTable }) {
+  const [form, setForm] = useState({ name: "", phone: "", table: initialTable });
+  const [err, setErr] = useState("");
+  const submit = (e) => {
+    e.preventDefault();
+    const name = form.name.trim();
+    const phone = phoneKey(form.phone);
+    const table = form.table.trim();
+    if (name.length < 2) return setErr("Please enter your name.");
+    if (phone.length < 10) return setErr("Please enter a 10-digit mobile number.");
+    if (!table) return setErr("Please enter your table number.");
+    onSubmit({ name, phone, table });
+  };
+  const field = "w-full border border-[#EAE4D3] bg-[#FAF8F2] px-4 py-3 text-sm rounded-2xl focus:outline-none focus:ring-2 focus:ring-[#C9A66B]";
+  return (
+    <div className="relative z-10 w-full max-w-sm bg-white/97 backdrop-blur-xl rounded-3xl p-6 shadow-2xl">
+      <p className="font-display text-2xl font-600 text-[#16261F] leading-tight">Welcome to Serengeti</p>
+      <p className="font-ui text-xs text-[#5c5648] mt-1 mb-4">Tell us who you are and where you're sitting, and you can order straight from your phone.</p>
+      <form onSubmit={submit} className="space-y-3">
+        <input autoFocus placeholder="Your name" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} className={field} />
+        <input placeholder="Mobile number" value={form.phone} inputMode="tel" autoComplete="tel"
+          onChange={(e) => setForm({ ...form, phone: e.target.value })} className={field} />
+        <input placeholder="Table number" value={form.table} inputMode="numeric"
+          onChange={(e) => setForm({ ...form, table: e.target.value })} className={field} />
+        {err && <p className="text-[#C1694F] text-xs">{err}</p>}
+        <button type="submit" className="w-full bg-[#16261F] text-white py-3 rounded-2xl text-sm font-ui font-semibold uppercase tracking-wide hover:bg-[#1F3A2E] transition shadow-lg">
+          Start Ordering
+        </button>
+      </form>
+      <button onClick={onBack} className="mt-4 text-[#5c5648] text-xs font-ui underline mx-auto block">← Back</button>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// GUEST APP — a customer orders from their own phone. Name, mobile and table
+// are fixed at login; "We're done" closes the table and bills automatically.
+// ---------------------------------------------------------------------------
+function GuestApp({ guest, menu, orders, onExit }) {
+  const [cart, setCart] = useState([]);
+  const [note, setNote] = useState("");
+  const [search, setSearch] = useState("");
+  const [category, setCategory] = useState("All");
+  const [placing, setPlacing] = useState(false);
+  const [justPlaced, setJustPlaced] = useState(false);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const [closing, setClosing] = useState(false);
+  const [bill, setBill] = useState(null);
+  const [error, setError] = useState("");
+
+  const isMine = (o) => !o.billed && o.table === guest.table && phoneKey(o.customerPhone) === phoneKey(guest.phone);
+  const myOrders = orders.filter(isMine).sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt));
+  const myTotal = myOrders.reduce((s, o) => s + o.items.reduce((s2, it) => s2 + it.price * it.qty, 0), 0);
+
+  const categories = [...new Set(menu.map((m) => m.category))];
+  const available = menu.filter((m) =>
+    m.available !== false &&
+    m.name.toLowerCase().includes(search.toLowerCase()) &&
+    (category === "All" || m.category === category)
+  );
+
+  const cartQtyFor = (itemId) => cart.filter((l) => l.menuItemId === itemId).reduce((s, l) => s + l.qty, 0);
+  const addToCart = (item) => {
+    setCart((c) => {
+      const exists = c.find((x) => x.menuItemId === item.id && !x.remarks);
+      if (exists) return c.map((x) => x === exists ? { ...x, qty: x.qty + 1 } : x);
+      return [...c, { id: uid(), menuItemId: item.id, name: item.name, price: item.price, qty: 1, remarks: "" }];
+    });
+  };
+  const removeOne = (item) => {
+    setCart((c) => {
+      const line = c.find((x) => x.menuItemId === item.id && !x.remarks);
+      if (!line) return c;
+      if (line.qty <= 1) return c.filter((x) => x !== line);
+      return c.map((x) => x === line ? { ...x, qty: x.qty - 1 } : x);
+    });
+  };
+  const updateLine = (id, patch) => setCart((c) => c.map((l) => l.id === id ? { ...l, ...patch } : l));
+  const removeLine = (id) => setCart((c) => c.filter((l) => l.id !== id));
+  const cartCount = cart.reduce((s, l) => s + l.qty, 0);
+  const cartTotal = cart.reduce((s, l) => s + l.price * l.qty, 0);
+
+  const placeOrder = async () => {
+    if (cart.length === 0 || placing) return;
+    setPlacing(true); setError("");
+    try {
+      await guestPlaceOrder({
+        id: uid(), table: guest.table, items: cart.map((l) => ({ ...l, remarks: l.remarks.trim(), status: "pending" })),
+        urgent: false, quick: false, customerName: guest.name, customerPhone: guest.phone,
+        guestNote: note.trim(), source: "guest", status: "pending",
+        serverName: `${guest.name} (Guest)`, createdAt: new Date().toISOString(), billed: false,
+      });
+      setCart([]); setNote(""); setJustPlaced(true);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (e) {
+      console.error(e);
+      setError("Couldn't send your order — please check your connection and try again.");
+    } finally {
+      setPlacing(false);
+    }
+  };
+
+  const closeTable = async () => {
+    setClosing(true); setError("");
+    try {
+      const b = await guestCloseTable(isMine, (mine) => ({
+        id: uid(), table: guest.table, customerName: guest.name, customerPhone: guest.phone,
+        items: mine.flatMap((o) => o.items.map((it) => ({ name: it.name, price: it.price, qty: it.qty, remarks: it.remarks }))),
+        extras: [], total: mine.reduce((s, o) => s + o.items.reduce((s2, it) => s2 + it.price * it.qty, 0), 0),
+        createdAt: new Date().toISOString(), source: "guest", orderCount: mine.length,
+      }));
+      setConfirmClose(false);
+      if (b) setBill(b);
+      else setError("Your table has already been billed by our team — please ask a staff member if you need a copy.");
+    } catch (e) {
+      console.error(e);
+      setError("Couldn't close the table — please try again, or ask a staff member.");
+    } finally {
+      setClosing(false);
+    }
+  };
+
+  // Final screen: the clubbed bill.
+  if (bill) {
+    return (
+      <div className="relative z-10 min-h-screen flex flex-col items-center px-4 py-8">
+        <div className="text-center mb-5">
+          <div className="font-display text-3xl font-600 text-white">Thank you, {guest.name}!</div>
+          <p className="font-ui text-xs text-[#EAE4D3] mt-1">Your table is closed. To order again, log in with your name, mobile and table number.</p>
+        </div>
+        <BillReceipt bill={bill} onClose={onExit} />
+      </div>
+    );
+  }
+
+  return (
+    <div className="relative z-10 min-h-screen flex flex-col items-center px-3 sm:px-4 py-6">
+      <div className="w-full max-w-4xl">
+        <div className="flex items-center justify-between gap-3 mb-4">
+          <div className="flex items-center gap-3 min-w-0">
+            <img src={BRAND.logo} alt="Serengeti" className="h-10 w-auto drop-shadow" />
+            <div className="min-w-0">
+              <div className="font-display text-xl font-600 text-white leading-tight truncate">Hi, {guest.name}</div>
+              <div className="font-ui text-[10px] text-[#C9A66B] uppercase tracking-widest truncate">Table {guest.table} · {guest.phone}</div>
+            </div>
+          </div>
+          <button onClick={onExit} className="shrink-0 text-[#EAE4D3] text-xs font-ui underline flex items-center gap-1"><LogOut size={14} /> Leave</button>
+        </div>
+
+        {(justPlaced || myOrders.length > 0) && (
+          <div className="bg-[#C9A66B] text-white rounded-2xl px-4 py-3 mb-4 shadow-lg flex items-start gap-3">
+            <Clock size={18} className="shrink-0 mt-0.5" />
+            <div className="text-sm font-ui">
+              <span className="font-semibold">{justPlaced ? "Your order has been sent to the kitchen." : "Your order is being prepared."}</span>{" "}
+              It usually takes about 30 minutes — thank you for your patience.
+            </div>
+          </div>
+        )}
+        {error && <div className="bg-[#C1694F] text-white rounded-2xl px-4 py-3 mb-4 text-sm font-ui">{error}</div>}
+
+        <div className="bg-[#FAF8F2] rounded-3xl shadow-2xl p-4 sm:p-6">
+          <div className="grid md:grid-cols-3 gap-6">
+            <div className="md:col-span-2">
+              <div className="font-display text-xl font-600 text-[#16261F] mb-3 flex items-center gap-2"><UtensilsCrossed size={18} /> Menu</div>
+              <div className="relative mb-3">
+                <Search size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-[#9C9686]" />
+                <input value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search the menu…"
+                  className="w-full border border-[#EAE4D3] bg-white pl-11 pr-4 py-3 rounded-full text-sm shadow-sm" />
+              </div>
+              <CategoryChips categories={categories} selected={category} onSelect={setCategory} />
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                {available.length === 0 && <p className="text-sm text-[#9C9686] font-ui col-span-full">No dishes found.</p>}
+                {available.map((item) => (
+                  <DishCard key={item.id} item={item} qty={cartQtyFor(item.id)} onAdd={addToCart} onRemove={removeOne} />
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div id="guest-cart" className="bg-white rounded-2xl shadow-md p-4 md:sticky md:top-4 scroll-mt-4">
+                <div className="font-display text-lg font-600 text-[#16261F] mb-3 flex items-center gap-2"><ShoppingBag size={16} /> Your Order</div>
+                {cart.length === 0 && <p className="text-xs text-[#9C9686] font-ui">Tap "Add" on a dish to start.</p>}
+                <div className="space-y-3 mb-3 max-h-[45vh] overflow-y-auto">
+                  {cart.map((l) => (
+                    <div key={l.id} className="border-b border-dashed border-[#F0EBDD] pb-2">
+                      <div className="flex items-center justify-between text-sm gap-2">
+                        <span className="text-[#16261F] truncate">{l.name}</span>
+                        <button onClick={() => removeLine(l.id)} className="shrink-0"><Trash2 size={14} className="text-[#C1694F]" /></button>
+                      </div>
+                      <div className="flex items-center justify-between mt-1">
+                        <div className="flex items-center gap-2">
+                          <button onClick={() => updateLine(l.id, { qty: Math.max(1, l.qty - 1) })} className="w-6 h-6 flex items-center justify-center bg-[#F0EBDD] rounded-full"><Minus size={12} /></button>
+                          <span className="font-ticket text-sm w-4 text-center">{l.qty}</span>
+                          <button onClick={() => updateLine(l.id, { qty: l.qty + 1 })} className="w-6 h-6 flex items-center justify-center bg-[#F0EBDD] rounded-full"><Plus size={12} /></button>
+                        </div>
+                        <span className="font-ticket text-sm text-[#8a6f42]">{money(l.price * l.qty)}</span>
+                      </div>
+                      <input value={l.remarks} onChange={(e) => updateLine(l.id, { remarks: e.target.value })}
+                        placeholder="Note for the chef, e.g. no veggies"
+                        className="w-full mt-1.5 border border-[#F0EBDD] rounded-xl px-2.5 py-1.5 text-xs font-ui" />
+                    </div>
+                  ))}
+                </div>
+                {cart.length > 0 && (
+                  <>
+                    <textarea value={note} onChange={(e) => setNote(e.target.value)} rows={2}
+                      placeholder="Anything else for the chef? (optional)"
+                      className="w-full mb-3 border border-[#F0EBDD] rounded-xl px-2.5 py-2 text-xs font-ui" />
+                    <div className="flex justify-between font-display font-600 text-base mb-3 text-[#16261F]"><span>Total</span><span>{money(cartTotal)}</span></div>
+                  </>
+                )}
+                <button onClick={placeOrder} disabled={cart.length === 0 || placing}
+                  className="w-full bg-[#16261F] disabled:opacity-30 text-white py-3 rounded-full text-sm font-ui font-semibold uppercase tracking-wide flex items-center justify-center gap-2 shadow-lg">
+                  {placing ? <Loader2 size={16} className="animate-spin" /> : null} {placing ? "Sending…" : "Place Order"} {!placing && <ArrowRight size={16} />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {myOrders.length > 0 && (
+            <div className="mt-8">
+              <div className="font-display text-xl font-600 text-[#16261F] mb-3 flex items-center gap-2"><Clock size={18} /> Your Orders So Far</div>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-4">
+                {myOrders.map((o) => <OrderTicket key={o.id} order={o} />)}
+              </div>
+              <div className="bg-white rounded-2xl shadow-md p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="font-display text-lg font-600 text-[#16261F]">Finished? Total so far {money(myTotal)}</div>
+                  <p className="text-xs font-ui text-[#5c5648]">We'll close your table and prepare your bill right away.</p>
+                </div>
+                <button onClick={() => setConfirmClose(true)}
+                  className="bg-[#C1694F] text-white px-5 py-3 rounded-full text-sm font-ui font-semibold uppercase tracking-wide shadow-lg flex items-center justify-center gap-2">
+                  <Check size={16} /> We're done — no more orders
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {cart.length > 0 && (
+        <button onClick={() => document.getElementById("guest-cart")?.scrollIntoView({ behavior: "smooth", block: "start" })}
+          className="md:hidden fixed bottom-3 left-3 right-3 z-30 bg-[#16261F] text-white rounded-full shadow-2xl px-5 py-3.5 flex items-center justify-between">
+          <span className="font-ui text-sm font-medium">{cartCount} item{cartCount !== 1 ? "s" : ""} · {money(cartTotal)}</span>
+          <span className="font-ui text-sm font-semibold flex items-center gap-1">View Order <ArrowRight size={14} /></span>
+        </button>
+      )}
+
+      {confirmClose && (
+        <div className="fixed inset-0 z-40 bg-black/60 flex items-center justify-center px-4" onClick={() => !closing && setConfirmClose(false)}>
+          <div className="bg-white rounded-3xl p-6 w-full max-w-sm shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <p className="font-display text-2xl font-600 text-[#16261F] mb-2">Close your table?</p>
+            <p className="font-ui text-sm text-[#5c5648] mb-4">
+              This ends your ordering and creates one bill for everything you've ordered ({money(myTotal)}). To order more afterwards, you'll log in again.
+            </p>
+            <div className="flex gap-2">
+              <button onClick={() => setConfirmClose(false)} disabled={closing} className="flex-1 bg-[#F0EBDD] text-[#16261F] py-3 rounded-full text-sm font-ui font-semibold uppercase">Not yet</button>
+              <button onClick={closeTable} disabled={closing} className="flex-1 bg-[#C1694F] disabled:opacity-60 text-white py-3 rounded-full text-sm font-ui font-semibold uppercase flex items-center justify-center gap-2">
+                {closing ? <Loader2 size={16} className="animate-spin" /> : null} Yes, bill me
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -826,6 +1177,9 @@ function OrderTicket({ order, footer, onAddItems, selection }) {
         </div>
       </div>
       <div className="perf" />
+      {order.guestNote && (
+        <div className="mx-4 mt-3 rounded-xl bg-[#C1694F]/10 px-3 py-2 text-[11px] font-ui text-[#C1694F]">Guest note: {order.guestNote}</div>
+      )}
       <div className="px-4 py-3 space-y-2 font-ticket">
         {order.items.map((it) => {
           const st = itemStatus(order, it);
@@ -1968,6 +2322,7 @@ function BillReceipt({ bill, onClose }) {
         </div>
         <div className="perf mb-3" />
         <div className="flex justify-between text-xs mb-1"><span>Customer</span><span>{bill.customerName}</span></div>
+        {bill.customerPhone && <div className="flex justify-between text-xs mb-1"><span>Mobile</span><span>{bill.customerPhone}</span></div>}
         <div className="flex justify-between text-xs mb-3"><span>Table</span><span>{bill.table}</span></div>
         <div className="perf mb-3" />
         <div className="space-y-1 text-sm mb-3">
@@ -2000,6 +2355,8 @@ function BillReceipt({ bill, onClose }) {
 // ---------------------------------------------------------------------------
 function BillHistory({ bills, parties }) {
   const [range, setRange] = useState("today");
+  const [clubbed, setClubbed] = useState(true);
+  const [openGroups, setOpenGroups] = useState({});
   const todayKey = todayDateStr();
   const monthPrefix = todayKey.slice(0, 7);
 
@@ -2015,6 +2372,28 @@ function BillHistory({ bills, parties }) {
     return range === "today" ? key === todayKey : key.slice(0, 7) === monthPrefix;
   });
 
+  // Club bills for the same customer (same mobile — or, with no mobile, the same
+  // name) into one line. Anonymous "Guest" bills with no mobile stay separate.
+  const customerKey = (b) => {
+    const ph = phoneKey(b.customerPhone);
+    if (ph) return `p:${ph}`;
+    const nm = (b.customerName || "").trim().toLowerCase();
+    return nm && nm !== "guest" ? `n:${nm}` : `id:${b.id}`;
+  };
+  const groups = [];
+  const byKey = {};
+  filtered.forEach((b) => {
+    const k = clubbed ? customerKey(b) : `id:${b.id}`;
+    if (!byKey[k]) { byKey[k] = { key: k, bills: [] }; groups.push(byKey[k]); }
+    byKey[k].bills.push(b);
+  });
+  groups.forEach((g) => {
+    g.total = g.bills.reduce((s, b) => s + b.total, 0);
+    g.latest = g.bills[0]; // filtered is newest-first
+    g.name = g.latest.customerName;
+    g.phone = g.bills.map((b) => b.customerPhone).find(Boolean) || "";
+  });
+
   const total = filtered.reduce((s, b) => s + b.total, 0);
   const tableCount = filtered.filter((b) => b.kind === "Table").length;
   const partyCount = filtered.filter((b) => b.kind === "Birthday").length;
@@ -2028,6 +2407,10 @@ function BillHistory({ bills, parties }) {
           <button onClick={() => setRange("month")} className={`px-4 py-1.5 rounded-full text-xs font-ui font-medium uppercase tracking-wide ${range === "month" ? "bg-[#16261F] text-white" : "text-[#5c5648]"}`}>This Month</button>
         </div>
       </div>
+      <label className="flex items-center gap-2 text-xs font-ui text-[#5c5648] mb-3 cursor-pointer w-fit">
+        <input type="checkbox" checked={clubbed} onChange={(e) => setClubbed(e.target.checked)} className="w-4 h-4 accent-[#7C8F5E]" />
+        Club repeat customers (same name &amp; mobile) into one line
+      </label>
 
       <div className="grid grid-cols-3 gap-3 mb-4">
         <div className="bg-white rounded-2xl shadow-sm p-4">
@@ -2050,14 +2433,42 @@ function BillHistory({ bills, parties }) {
         </div>
         <div className="divide-y divide-[#F0EBDD] max-h-[55vh] overflow-y-auto">
           {filtered.length === 0 && <div className="px-4 py-6 text-sm text-[#9C9686] font-ui text-center">No bills {range === "today" ? "today" : "this month"} yet.</div>}
-          {filtered.map((b) => (
-            <div key={b.id} className="grid grid-cols-[60px_1fr_90px_90px] gap-2 px-4 py-2.5 items-center text-sm">
-              <span className="font-ticket text-xs text-[#9C9686]">{new Date(b.createdAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>
-              <span className="text-[#16261F] truncate">{b.label} <span className="text-[#9C9686]">— {b.customerName}</span></span>
-              <span><Tag tone={b.kind === "Birthday" ? "quick" : "default"}>{b.kind}</Tag></span>
-              <span className="font-ticket text-sm text-right text-[#16261F]">{money(b.total)}</span>
-            </div>
-          ))}
+          {groups.map((g) => {
+            const multi = g.bills.length > 1;
+            const open = !!openGroups[g.key];
+            const b = g.latest;
+            return (
+              <div key={g.key}>
+                <div onClick={multi ? () => setOpenGroups({ ...openGroups, [g.key]: !open }) : undefined}
+                  className={`grid grid-cols-[60px_1fr_90px_90px] gap-2 px-4 py-2.5 items-center text-sm ${multi ? "cursor-pointer hover:bg-[#FAF8F2]" : ""}`}>
+                  <span className="font-ticket text-xs text-[#9C9686]">{new Date(b.createdAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })}</span>
+                  <span className="min-w-0">
+                    <span className="block text-[#16261F] truncate">{g.name || "Guest"}{g.phone ? <span className="text-[#9C9686]"> · {g.phone}</span> : null}</span>
+                    <span className="block text-[11px] text-[#9C9686] truncate">
+                      {multi ? `${g.bills.length} bills · ${[...new Set(g.bills.map((x) => x.label))].join(", ")} ${open ? "▲" : "▼"}` : b.label}
+                    </span>
+                  </span>
+                  <span><Tag tone={b.kind === "Birthday" ? "quick" : "default"}>{multi ? "Clubbed" : b.kind}</Tag></span>
+                  <span className="font-ticket text-sm text-right text-[#16261F]">{money(g.total)}</span>
+                </div>
+                {multi && open && (
+                  <div className="bg-[#FAF8F2] px-4 py-2 space-y-2">
+                    {g.bills.map((x) => (
+                      <div key={x.id} className="text-xs font-ticket">
+                        <div className="flex justify-between text-[#16261F]">
+                          <span>{new Date(x.createdAt).toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit" })} · {x.label}</span>
+                          <span>{money(x.total)}</span>
+                        </div>
+                        {x.items && (
+                          <div className="text-[#9C9686] pl-2">{x.items.map((it) => `${it.qty}× ${it.name}`).join(", ")}</div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         <div className="grid grid-cols-[60px_1fr_90px_90px] gap-2 px-4 py-3 bg-[#FAF8F2] border-t border-[#F0EBDD]">
           <span></span><span className="font-ui font-semibold text-sm text-[#16261F]">Total</span><span></span>
